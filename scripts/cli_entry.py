@@ -305,6 +305,11 @@ def _run_oneshot(clean_args: List[str], root: Path) -> int:
     except Exception:
         pass
     stamp = time.strftime("%Y%m%d-%H%M%S") + "-%d" % os.getpid()
+    job_token = "".join(
+        ch for ch in str(os.environ.get("MM_ONE_SHOT_JOB_TOKEN") or "") if ch.isalnum() or ch in "_-"
+    )[:64]
+    if job_token:
+        stamp += "-" + job_token
     log_path = log_dir / ("medeia-oneshot-%s.log" % stamp)
     status_path = log_path.with_suffix(".status.json")
     metadata = _oneshot_metadata(clean_args)

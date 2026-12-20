@@ -66,6 +66,25 @@ def test_validation_error_is_logged_and_marked_failed(tmp_path: Path) -> None:
     assert "exit code: %d" % proc.returncode in text
 
 
+def test_job_token_is_embedded_in_log_and_status_names(tmp_path: Path) -> None:
+    before = set(glob.glob(str(LOG_DIR / "medeia-oneshot-*.log")))
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "cli_entry.py"), "pipeline", "--pipeline", ".help", "--metadata-json", META],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env={**os.environ, "MM_ONE_SHOT_JOB_TOKEN": "extjob-123"},
+    )
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    new = sorted(set(glob.glob(str(LOG_DIR / "medeia-oneshot-*.log"))) - before)
+    assert len(new) == 1
+    log = Path(new[0])
+    assert log.name.endswith("-extjob-123.log")
+    status_path = log.with_suffix(".status.json")
+    assert status_path.is_file() and status_path.name.endswith("-extjob-123.status.json")
+
+
 def test_watchdog_aborts_hung_run(tmp_path: Path) -> None:
     code = (
         "import sys, time; sys.path.insert(0, %r)\n"
