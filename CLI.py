@@ -575,10 +575,6 @@ class CLI:
                 print(f"Medeia API is not running (http://{host}:{port}).")
                 raise typer.Exit(1)
             if foreground:
-                settings = api_server.read_settings()
-                if not settings.get("enabled"):
-                    print("Medeia API plugin is disabled. Set plugin.api.enabled true first (.config).")
-                    raise typer.Exit(1)
                 address = api_server.ensure_started()
                 if not address:
                     raise typer.Exit(1)
