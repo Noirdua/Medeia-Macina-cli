@@ -679,6 +679,9 @@ class CLI:
     def _ensure_api_connection(self) -> bool:
         """Require a verified API URL/token before showing the REPL."""
         try:
+            from scripts.api_compat import ensure_api_url_support
+
+            ensure_api_url_support()
             from rich.prompt import Prompt
             from medeia_api import client as api_client
             from medeia_api import server as api_server

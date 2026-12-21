@@ -122,7 +122,12 @@ def _run_api_frontend(clean_args: List[str]) -> Optional[int]:
     try:
         from medeia_api.client import run_command_via_api, run_tokens_via_api
     except Exception:
-        return None
+        try:
+            from scripts.api_shell import run_one_shot_via_shell
+
+            return run_one_shot_via_shell(list(clean_args))
+        except Exception:
+            return None
     try:
         if pipeline_text is not None:
             return run_command_via_api(pipeline_text)
@@ -145,6 +150,22 @@ def _run_cli(clean_args: List[str]) -> int:
     routed = _run_api_frontend(clean_args)
     if routed is not None:
         return int(routed)
+
+    # CLI-only installs have no API core package: act as a thin HTTP shell.
+    try:
+        import medeia_api  # noqa: F401
+        import PluginCore  # noqa: F401
+        import SYS  # noqa: F401
+    except Exception:
+        try:
+            from scripts.api_shell import run_api_shell, run_one_shot_via_shell
+
+            if not clean_args or str(clean_args[0]).strip().lower() in {"repl"}:
+                return int(run_api_shell())
+            return int(run_one_shot_via_shell(list(clean_args)))
+        except Exception as exc:
+            print(f"Medeia CLI frontend could not connect to an API server: {exc}", file=sys.stderr)
+            return 1
 
     try:
         sys.argv[1:] = list(clean_args)
@@ -422,6 +443,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     and removed before dispatching to the selected runner.
     """
     args = list(argv) if argv is not None else list(sys.argv[1:])
+
+    try:
+        from scripts.api_compat import ensure_api_url_support
+
+        ensure_api_url_support()
+    except Exception:
+        pass
 
     clean_args = _strip_mode_args(args)
 
