@@ -651,8 +651,95 @@ class CLI:
 
         self.build_app()()
 
+    def _save_api_connection(self, url: str, token: str) -> None:
+        try:
+            from SYS.config import clear_config_cache, load_config, save_config
+        except Exception:
+            return
+        config = load_config()
+        if not isinstance(config, dict):
+            config = {}
+        plugin = config.get("plugin")
+        if not isinstance(plugin, dict):
+            plugin = {}
+            config["plugin"] = plugin
+        block_key = next((key for key in plugin.keys() if str(key).lower() == "api"), "api")
+        block = plugin.get(block_key)
+        if not isinstance(block, dict):
+            block = {}
+        block["url"] = str(url or "").strip()
+        block["token"] = str(token or "").strip()
+        plugin[block_key] = block
+        try:
+            save_config(config)
+            clear_config_cache()
+        except Exception:
+            pass
+
+    def _ensure_api_connection(self) -> bool:
+        """Require a verified API URL/token before showing the REPL."""
+        try:
+            from rich.prompt import Prompt
+            from medeia_api import client as api_client
+            from medeia_api import server as api_server
+        except Exception as exc:
+            console.print(f"[red]Could not load API client: {exc}[/red]")
+            return False
+        try:
+            config = self._config_loader.load()
+            settings = api_server.read_settings(config)
+        except Exception:
+            settings = {"host": "0.0.0.0", "port": 8765, "token": "", "url": ""}
+        existing_url = str(settings.get("url") or "").strip()
+        existing_token = str(settings.get("token") or "").strip()
+        if existing_url:
+            ok, _msg, _status = api_client.probe_connection(settings, timeout=2.5)
+            if ok:
+                return True
+        default_url = existing_url or f"http://{api_server._local_host(settings) or '127.0.0.1'}:{int(settings.get('port') or 8765)}"
+        if not sys.stdin.isatty():
+            print(
+                f"Not connected to Medeia API at {existing_url or default_url}. "
+                "Run 'mm' interactively to enter the API URL and token.",
+                file=sys.stderr,
+            )
+            return False
+        console.print()
+        console.print("[bold]Connect to Medeia API[/bold]")
+        console.print("[dim]Enter the API URL and token to get connected before continuing.[/dim]")
+        current_url = default_url
+        current_token = existing_token
+        while True:
+            try:
+                raw_url = Prompt.ask("API URL", default=current_url)
+                label = "API token"
+                if current_token:
+                    label += " (Enter to keep current)"
+                raw_token = Prompt.ask(label, password=True, show_default=False, default=current_token)
+            except (EOFError, KeyboardInterrupt):
+                console.print("\n[red]Connection setup cancelled.[/red]")
+                return False
+            normalized, error = api_client.normalize_api_url(raw_url)
+            if error:
+                console.print(f"[red]{error}[/red]")
+                current_url = str(raw_url or current_url)
+                continue
+            token = str(raw_token or "").strip()
+            ok, message, _status = api_client.probe_connection({"url": normalized, "token": token}, timeout=4.0)
+            if ok:
+                self._save_api_connection(normalized, token)
+                console.print(f"[green]Connected[/green] — {message} ({normalized})")
+                return True
+            console.print(f"[red]{message}[/red]")
+            if "127.0.0.1" in normalized or "localhost" in normalized:
+                console.print("[dim]For a local API, start it in another terminal with: mm api --start[/dim]")
+            current_url = normalized
+            current_token = token
+
     def run_repl(self) -> None:
         # console = Console(width=100)
+        if not self._ensure_api_connection():
+            raise typer.Exit(1)
 
         from SYS.design import load_kappa, load_quote
 
@@ -739,13 +826,23 @@ class CLI:
         config = self._config_loader.load()
         debug_enabled = sync_debug_from_config(config)
         try:
-            from medeia_api.server import ensure_started, owns_listener
+            from medeia_api import client as api_client
+            from medeia_api.server import ensure_started, owns_listener, read_settings
 
-            address = ensure_started(config)
-            if address and owns_listener():
-                _add_startup_check("LISTENING", "API", detail=address)
-            elif address:
-                _add_startup_check("ALREADY", "API", detail=address)
+            api_settings = read_settings(config)
+            connected_url = str(api_settings.get("url") or "").strip()
+            if connected_url:
+                ok, message, _status = api_client.probe_connection(api_settings, timeout=2.0)
+                if ok:
+                    _add_startup_check("CONNECTED", "API", detail=connected_url)
+                else:
+                    _add_startup_check("OFFLINE", "API", detail=connected_url if not message else f"{connected_url} — {message}")
+            else:
+                address = ensure_started(config)
+                if address and owns_listener():
+                    _add_startup_check("LISTENING", "API", detail=address)
+                elif address:
+                    _add_startup_check("ALREADY", "API", detail=address)
         except Exception:
             pass
         _install_rich_traceback(show_locals=debug_enabled)
