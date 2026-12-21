@@ -32,12 +32,16 @@ try:
     from prompt_toolkit.completion import Completer, Completion
     from prompt_toolkit.document import Document
     from prompt_toolkit.key_binding import KeyBindings
+    from prompt_toolkit.lexers import Lexer
+    from prompt_toolkit.styles import Style
 except Exception:  # pragma: no cover - prompt_toolkit is a CLI frontend dependency
     PromptSession = None  # type: ignore
     Completer = object  # type: ignore
     Completion = None  # type: ignore
     Document = object  # type: ignore
     KeyBindings = None  # type: ignore
+    Lexer = object  # type: ignore
+    Style = None  # type: ignore
 
 _CONSOLE = Console() if Console is not None else None
 
@@ -342,7 +346,13 @@ class _ApiCompleter(Completer):  # type: ignore[misc]
 
         previous = str(stage_tokens[-1].get("text") or "") if stage_tokens else ""
         previous_lower = previous.lower()
-        flags = _flag_entries(command)
+        all_flags = _flag_entries(command)
+        used_flags = {
+            str(token.get("text") or "").lower()
+            for token in stage_tokens[1:]
+            if str(token.get("text") or "").startswith("-")
+        }
+        flags = [(flag, desc) for flag, desc in all_flags if flag.lower() not in used_flags]
 
         if partial.startswith("-"):
             for flag, description in flags:
@@ -409,8 +419,141 @@ class _ApiCompleter(Completer):  # type: ignore[misc]
                 yield Completion(choice, start_position=start_position, display_meta="value")
 
 
+DEFAULT_PROMPT_TEXT = "<🜂🜄|🜁🜃>"
+DEFAULT_SHELL_APPEARANCE = {
+    "prompt_text": DEFAULT_PROMPT_TEXT,
+    "syntax_style": {
+        "bottom-toolbar": "noreverse",
+        "completion-menu": "bg:#1c1c1c #f2f2f2",
+        "completion-menu.completion": "bg:#1c1c1c #f2f2f2",
+        "completion-menu.completion.current": "bg:#264f78 #ffffff",
+        "completion-menu.meta.completion": "bg:#1c1c1c #d0d0d0",
+        "completion-menu.meta.completion.current": "bg:#264f78 #ffffff",
+        "completion-menu.multi-column-meta": "bg:#1c1c1c #d0d0d0",
+        "cmdlet": "#ffffff",
+        "action": "#ffd75f",
+        "argument": "#3b8eea",
+        "value": "#9a3209",
+        "string": "#6d0d93",
+        "pipe": "#4caf50",
+        "selection_at": "#f1c40f",
+        "selection_range": "#4caf50",
+        "selection_filter": "#f1c40f",
+        "system_hash": "#e5c07b",
+        "system_field": "#e06c75",
+        "system_op": "#56b6c2",
+        "system_number": "#98c379",
+        "template_func": "#56b6c2",
+        "template_bracket": "#e5c07b",
+        "template_or": "#d19a66",
+        "template_placeholder": "#98c379",
+        "template_field": "#c678dd",
+    },
+}
+
+_ACTION_FLAGS = {
+    "-search", "-add", "-delete", "-merge", "-download", "-convert", "-trim", "-archive",
+    "-install", "-uninstall", "-remove", "-update", "-browse", "-choose", "-available",
+    "-validate", "-get", "-inspect", "-list", "-start", "-stop", "-restart", "-pause",
+    "-resume", "-clear", "-clear-active",
+}
+
+
+def _load_shell_appearance() -> Dict[str, Any]:
+    config = load_connection()
+    url = str(config.get("url") or "").strip()
+    token = str(config.get("token") or "").strip()
+    if not url:
+        return dict(DEFAULT_SHELL_APPEARANCE)
+    try:
+        status, payload = _request_with_url(
+            {"url": url, "token": token},
+            "GET",
+            "/shell/config",
+            timeout=5.0,
+        )
+        if status == 200 and payload.get("ok"):
+            style = payload.get("syntax_style")
+            merged = dict(DEFAULT_SHELL_APPEARANCE["syntax_style"])
+            if isinstance(style, dict):
+                for key, value in style.items():
+                    if isinstance(key, str) and isinstance(value, str):
+                        merged[key] = value
+            if "selection_filter" not in merged and isinstance(style, dict) and style.get("selection_range"):
+                merged["selection_filter"] = str(style["selection_range"])
+            return {
+                "prompt_text": str(payload.get("prompt_text") or DEFAULT_PROMPT_TEXT),
+                "syntax_style": merged,
+            }
+    except Exception:
+        pass
+    return dict(DEFAULT_SHELL_APPEARANCE)
+
+
+def _lex_shell_line(line: str) -> List[Tuple[str, str]]:
+    tokens: List[Tuple[str, str]] = []
+    is_cmdlet = True
+    pattern = re.compile(r"""(\s+)|(\|)|("(?:\\.|[^"])*"?|'(?:\\.|[^'])*'?)|([^\s|]+)""")
+    for match in pattern.finditer(str(line or "")):
+        whitespace, pipe, quoted, word = match.groups()
+        if whitespace:
+            tokens.append(("", whitespace))
+            continue
+        if pipe:
+            tokens.append(("class:pipe", pipe))
+            is_cmdlet = True
+            continue
+        if quoted:
+            tokens.append(("class:string", quoted))
+            is_cmdlet = False
+            continue
+        if not word:
+            continue
+        if word.startswith("@"):
+            rest = word[1:]
+            tokens.append(("class:selection_at", "@"))
+            if rest:
+                if re.fullmatch(r"\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*", rest):
+                    tokens.append(("class:selection_range", rest))
+                else:
+                    tokens.append(("class:selection_filter", rest))
+            is_cmdlet = False
+            continue
+        if is_cmdlet:
+            tokens.append(("class:cmdlet", word))
+            is_cmdlet = False
+            continue
+        if word.startswith("-"):
+            flag_class = "class:action" if word.lower() in _ACTION_FLAGS else "class:argument"
+            tokens.append((flag_class, word))
+            continue
+        if word.startswith("#"):
+            tokens.append(("class:system_hash", word))
+            continue
+        if ":" in word and "://" not in word and not re.match(r"^[A-Za-z]:[\\/]", word):
+            key_part, sep, rest = word.partition(":")
+            if key_part and rest:
+                tokens.append(("class:argument", key_part + sep))
+                tokens.append(("class:value", rest))
+                continue
+        tokens.append(("class:value", word))
+    return tokens
+
+
+class _ShellLexer(Lexer):  # type: ignore[misc]
+    def lex_document(self, document: Any):
+        def get_line(lineno: int) -> List[Tuple[str, str]]:
+            try:
+                line = document.lines[lineno]
+            except Exception:
+                line = ""
+            return _lex_shell_line(line)
+
+        return get_line
+
+
 def _build_prompt_session():
-    if PromptSession is None or KeyBindings is None or not sys.stdin.isatty():
+    if PromptSession is None or KeyBindings is None or Lexer is object or not sys.stdin.isatty():
         return None
     bindings = KeyBindings()
 
@@ -434,15 +577,24 @@ def _build_prompt_session():
             return
         buffer.validate_and_handle()
 
+    appearance = _load_shell_appearance()
+    prompt_text = str(appearance.get("prompt_text") or DEFAULT_PROMPT_TEXT)
+    style_dict = appearance.get("syntax_style") if isinstance(appearance.get("syntax_style"), dict) else {}
+    try:
+        style = Style.from_dict(style_dict) if Style is not None else None
+    except Exception:
+        style = None
     try:
         return PromptSession(
             completer=_ApiCompleter(),
+            lexer=_ShellLexer(),
+            style=style,
             complete_while_typing=True,
             key_bindings=bindings,
+            prompt=prompt_text,
         )
     except Exception:
         return None
-
 
 def render_result(payload: Dict[str, Any]) -> None:
     if not isinstance(payload, dict):
@@ -572,7 +724,7 @@ def run_api_shell() -> int:
     while True:
         try:
             if prompt_session is not None:
-                line = prompt_session.prompt("> ").strip()
+                line = prompt_session.prompt().strip()
             else:
                 line = input("> ").strip()
         except (EOFError, KeyboardInterrupt):
@@ -613,6 +765,8 @@ def run_api_shell() -> int:
         rc = _run_command(command_text=line)
         if low.startswith((".plugin", ".config")):
             _CATALOG.invalidate()
+        if low.startswith(".config"):
+            prompt_session = _build_prompt_session()
         _ = rc
     return 0
 
