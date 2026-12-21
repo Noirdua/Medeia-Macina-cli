@@ -16,6 +16,15 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from scripts.api_compat import _probe_connection, _request_with_url, normalize_api_url
+from scripts import cli_config
+from scripts.cli_config import (
+    load_cli_config,
+    load_connection,
+    load_shell_appearance,
+    save_cli_config,
+    save_connection,
+)
+from scripts.cli_visuals import print_quote, render_banner, render_startup_status
 
 
 try:
@@ -51,49 +60,6 @@ def _print(*args: Any, **kwargs: Any) -> None:
         _CONSOLE.print(*args, **kwargs)
     else:
         print(*args, **kwargs)
-
-
-def _connection_config_path() -> Path:
-    env_path = str(os.environ.get("MEDEIA_CLI_CONFIG") or "").strip()
-    if env_path:
-        return Path(env_path).expanduser()
-    return Path.home() / ".config" / "medeia-macina" / "connection.json"
-
-
-def load_connection() -> Dict[str, str]:
-    config: Dict[str, str] = {}
-    try:
-        path = _connection_config_path()
-        if path.is_file():
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                config["url"] = str(data.get("url") or "").strip()
-                config["token"] = str(data.get("token") or "").strip()
-    except Exception:
-        pass
-    env_url = str(os.environ.get("MEDEIA_API_URL") or "").strip()
-    env_token = str(os.environ.get("MEDEIA_API_TOKEN") or "").strip()
-    if env_url:
-        config["url"] = env_url
-    if env_token:
-        config["token"] = env_token
-    return config
-
-
-def save_connection(url: str, token: str) -> None:
-    try:
-        path = _connection_config_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps({"url": str(url or "").strip(), "token": str(token or "").strip()}, indent=2),
-            encoding="utf-8",
-        )
-        try:
-            os.chmod(path, 0o600)
-        except Exception:
-            pass
-    except Exception as exc:
-        print(f"Warning: could not save CLI connection settings: {exc}", file=sys.stderr)
 
 
 def _ask(prompt: str, *, default: str = "", password: bool = False) -> str:
@@ -419,37 +385,12 @@ class _ApiCompleter(Completer):  # type: ignore[misc]
                 yield Completion(choice, start_position=start_position, display_meta="value")
 
 
-DEFAULT_PROMPT_TEXT = "<🜂🜄|🜁🜃>"
-DEFAULT_SHELL_APPEARANCE = {
-    "prompt_text": DEFAULT_PROMPT_TEXT,
-    "syntax_style": {
-        "bottom-toolbar": "noreverse",
-        "completion-menu": "bg:#1c1c1c #f2f2f2",
-        "completion-menu.completion": "bg:#1c1c1c #f2f2f2",
-        "completion-menu.completion.current": "bg:#264f78 #ffffff",
-        "completion-menu.meta.completion": "bg:#1c1c1c #d0d0d0",
-        "completion-menu.meta.completion.current": "bg:#264f78 #ffffff",
-        "completion-menu.multi-column-meta": "bg:#1c1c1c #d0d0d0",
-        "cmdlet": "#ffffff",
-        "action": "#ffd75f",
-        "argument": "#3b8eea",
-        "value": "#9a3209",
-        "string": "#6d0d93",
-        "pipe": "#4caf50",
-        "selection_at": "#f1c40f",
-        "selection_range": "#4caf50",
-        "selection_filter": "#f1c40f",
-        "system_hash": "#e5c07b",
-        "system_field": "#e06c75",
-        "system_op": "#56b6c2",
-        "system_number": "#98c379",
-        "template_func": "#56b6c2",
-        "template_bracket": "#e5c07b",
-        "template_or": "#d19a66",
-        "template_placeholder": "#98c379",
-        "template_field": "#c678dd",
-    },
-}
+DEFAULT_PROMPT_TEXT = cli_config.DEFAULT_PROMPT_TEXT
+
+
+def _load_shell_appearance() -> Dict[str, Any]:
+    return load_shell_appearance()
+
 
 _ACTION_FLAGS = {
     "-search", "-add", "-delete", "-merge", "-download", "-convert", "-trim", "-archive",
@@ -457,37 +398,6 @@ _ACTION_FLAGS = {
     "-validate", "-get", "-inspect", "-list", "-start", "-stop", "-restart", "-pause",
     "-resume", "-clear", "-clear-active",
 }
-
-
-def _load_shell_appearance() -> Dict[str, Any]:
-    config = load_connection()
-    url = str(config.get("url") or "").strip()
-    token = str(config.get("token") or "").strip()
-    if not url:
-        return dict(DEFAULT_SHELL_APPEARANCE)
-    try:
-        status, payload = _request_with_url(
-            {"url": url, "token": token},
-            "GET",
-            "/shell/config",
-            timeout=5.0,
-        )
-        if status == 200 and payload.get("ok"):
-            style = payload.get("syntax_style")
-            merged = dict(DEFAULT_SHELL_APPEARANCE["syntax_style"])
-            if isinstance(style, dict):
-                for key, value in style.items():
-                    if isinstance(key, str) and isinstance(value, str):
-                        merged[key] = value
-            if "selection_filter" not in merged and isinstance(style, dict) and style.get("selection_range"):
-                merged["selection_filter"] = str(style["selection_range"])
-            return {
-                "prompt_text": str(payload.get("prompt_text") or DEFAULT_PROMPT_TEXT),
-                "syntax_style": merged,
-            }
-    except Exception:
-        pass
-    return dict(DEFAULT_SHELL_APPEARANCE)
 
 
 def _lex_shell_line(line: str) -> List[Tuple[str, str]]:
@@ -591,10 +501,27 @@ def _build_prompt_session():
             style=style,
             complete_while_typing=True,
             key_bindings=bindings,
-            prompt=prompt_text,
         )
     except Exception:
         return None
+
+def _table_theme_kwargs() -> Dict[str, Any]:
+    try:
+        appearance = load_shell_appearance()
+        theme = cli_config.resolve_table_theme(appearance.get("theme"))
+        rows = theme.get("rows") or []
+        row_styles = [f"{fg} on {bg}" for fg, bg in rows if fg or bg]
+        kwargs: Dict[str, Any] = {}
+        if theme.get("header"):
+            kwargs["header_style"] = str(theme["header"])
+        if theme.get("border"):
+            kwargs["border_style"] = str(theme["border"])
+        if row_styles:
+            kwargs["row_styles"] = row_styles
+        return kwargs
+    except Exception:
+        return {}
+
 
 def render_result(payload: Dict[str, Any]) -> None:
     if not isinstance(payload, dict):
@@ -606,7 +533,8 @@ def render_result(payload: Dict[str, Any]) -> None:
     columns = payload.get("columns") if isinstance(payload.get("columns"), list) else []
     rows = payload.get("rows") if isinstance(payload.get("rows"), list) else []
     if columns and RichTable is not None:
-        table = RichTable(title=title or None)
+        theme_kw = _table_theme_kwargs()
+        table = RichTable(title=title or None, **theme_kw)
         table.add_column("#", justify="right", no_wrap=True)
         for column in columns:
             table.add_column(str(column))
@@ -713,32 +641,121 @@ def _select_row(index: int) -> int:
     return 0
 
 
+def _local_config_menu() -> bool:
+    """Edit CLI-owned settings (connection + prompt/syntax colors)."""
+    changed = False
+    while True:
+        config = load_cli_config()
+        appearance = config.get("appearance") if isinstance(config.get("appearance"), dict) else {}
+        style = appearance.get("syntax_style") if isinstance(appearance.get("syntax_style"), dict) else {}
+        _print()
+        _print("[bold]CLI Configuration[/bold]")
+        if RichTable is not None:
+            table = RichTable(title="CLI Settings", **_table_theme_kwargs())
+            table.add_column("#", justify="right")
+            table.add_column("Title")
+            table.add_column("Value")
+            table.add_row("1", "API connection", str(config.get("url") or "not set"))
+            table.add_row("2", "Prompt", str(appearance.get("prompt_text") or DEFAULT_PROMPT_TEXT))
+            table.add_row("3", "Theme", cli_config.normalize_theme_name(appearance.get("theme") or "rainbow"))
+            for index, (key, label) in enumerate(cli_config.SYNTAX_LABELS, start=4):
+                table.add_row(str(index), f"Syntax: {label}", str(style.get(key) or ""))
+            _print(table)
+        _print("[dim]Enter a number to edit, 's' for server/API config, or Enter to return.[/dim]")
+        try:
+            choice = input("config> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            return changed
+        if not choice:
+            return changed
+        if choice.lower() in {"s", "server"}:
+            _run_command(command_text=".config")
+            return changed
+        try:
+            number = int(choice)
+        except ValueError:
+            _print("[yellow]Enter a number, s, or press Enter.[/yellow]")
+            continue
+        if number == 1:
+            try:
+                ensure_connected(force=True)
+                changed = True
+            except SystemExit:
+                return changed
+            continue
+        if number == 2:
+            new_prompt = _ask("Prompt text", default=str(appearance.get("prompt_text") or DEFAULT_PROMPT_TEXT))
+            appearance = dict(appearance)
+            appearance["prompt_text"] = new_prompt
+            config["appearance"] = appearance
+            save_cli_config(config)
+            changed = True
+            _print("[green]Prompt updated.[/green]")
+            continue
+        if number == 3:
+            themes = cli_config.TABLE_THEME_NAMES
+            _print("[bold]Themes[/bold]")
+            for theme_index, theme_name in enumerate(themes, start=1):
+                marker = " (current)" if theme_name == cli_config.normalize_theme_name(appearance.get("theme") or "rainbow") else ""
+                _print(f"  {theme_index}. {theme_name}{marker}")
+            picked = _ask("Theme name or number", default=cli_config.normalize_theme_name(appearance.get("theme") or "rainbow"))
+            chosen = str(picked or "").strip()
+            if chosen.isdigit() and 1 <= int(chosen) <= len(themes):
+                chosen = themes[int(chosen) - 1]
+            normalized = cli_config.normalize_theme_name(chosen)
+            appearance = dict(appearance)
+            appearance["theme"] = normalized
+            config["appearance"] = appearance
+            save_cli_config(config)
+            changed = True
+            _print(f"[green]Theme set to {normalized}.[/green]")
+            continue
+        if 4 <= number < 4 + len(cli_config.SYNTAX_LABELS):
+            key, label = cli_config.SYNTAX_LABELS[number - 4]
+            current = str(style.get(key) or "")
+            new_value = _ask(f"{label} color (hex or name)", default=current)
+            appearance = dict(appearance)
+            style_copy = dict(style)
+            style_copy[key] = str(new_value or "").strip()
+            appearance["syntax_style"] = style_copy
+            config["appearance"] = appearance
+            save_cli_config(config)
+            changed = True
+            _print(f"[green]{label} updated.[/green]")
+            continue
+        _print("[yellow]Unknown setting.[/yellow]")
+
+
 def run_api_shell() -> int:
     url, _token = ensure_connected()
-    _print()
-    _print("[bold]Medeia-Macina API Shell[/bold]")
-    _print(f"[dim]Connected to {url}[/dim]")
-    _print("[dim]Type a command (e.g. file -search \"...\"), @N to select a row, .connect to change API, or exit.[/dim]")
+    render_banner()
+    render_startup_status(url)
+    _print("[dim]Type a command (e.g. file -search \"...\"), @N to select a row, .config for CLI settings, .connect to change API, or exit.[/dim]")
     _print("[dim]Tab completes commands/options; Ctrl+Space opens completions.[/dim]")
     prompt_session = _build_prompt_session()
     while True:
         try:
             if prompt_session is not None:
-                line = prompt_session.prompt().strip()
+                prompt_text = str(_load_shell_appearance().get("prompt_text") or DEFAULT_PROMPT_TEXT)
+                line = prompt_session.prompt(prompt_text).strip()
             else:
                 line = input("> ").strip()
         except (EOFError, KeyboardInterrupt):
             _print()
+            print_quote()
             break
         if not line:
             continue
         low = line.lower()
         if low in {"exit", "quit", "q"}:
+            print_quote()
             break
         if low in {"help", "?"}:
             _print("Commands are sent to the connected API server.")
             _print("  @N            select / follow up on a numbered result row")
-            _print("  .config       open server configuration (sections, plugins, preferences)")
+            _print("  .config       edit CLI settings (connection, prompt, theme, syntax colors)")
+            _print("  .theme NAME   switch CLI table theme (rainbow, nord, dracula, ...)")
+            _print("  .config server  open server/API configuration (sections, plugins, preferences)")
             _print("  .plugin       manage plugins (use .plugin -available to install)")
             _print("  .connect      change API URL/token")
             _print("  .jobs         list recent API jobs")
@@ -750,6 +767,35 @@ def run_api_shell() -> int:
                 _print(f"[dim]Connected to {url}[/dim]")
             except SystemExit:
                 return 1
+            continue
+        if low in {".config", "config"}:
+            try:
+                if _local_config_menu():
+                    render_banner()
+                    prompt_session = _build_prompt_session()
+            except Exception as exc:
+                _print(f"[red]Config error: {exc}[/red]")
+            continue
+        if low in {".config server", ".serverconfig"}:
+            _run_command(command_text=".config")
+            continue
+        if low == ".theme" or low.startswith(".theme "):
+            parts = line.split(maxsplit=1)
+            if len(parts) > 1 and parts[1].strip():
+                config = load_cli_config()
+                appearance = config.get("appearance") if isinstance(config.get("appearance"), dict) else {}
+                appearance["theme"] = cli_config.normalize_theme_name(parts[1].strip())
+                config["appearance"] = appearance
+                save_cli_config(config)
+                _print(f"[green]Theme set to {appearance['theme']}.[/green]")
+            else:
+                appearance = load_shell_appearance()
+                current_theme = cli_config.normalize_theme_name(appearance.get("theme"))
+                _print("[bold]Available themes[/bold]")
+                for theme_index, theme_name in enumerate(cli_config.TABLE_THEME_NAMES, start=1):
+                    marker = " (current)" if theme_name == current_theme else ""
+                    _print(f"  {theme_index}. {theme_name}{marker}")
+                _print("[dim]Use .theme NAME or .config option 3 to change theme.[/dim]")
             continue
         if low in {".jobs", "jobs"}:
             status, payload = _api_request("GET", "/jobs", timeout=15.0)
@@ -763,10 +809,8 @@ def run_api_shell() -> int:
             _select_row(int(match.group(1)))
             continue
         rc = _run_command(command_text=line)
-        if low.startswith((".plugin", ".config")):
+        if low.startswith(".plugin"):
             _CATALOG.invalidate()
-        if low.startswith(".config"):
-            prompt_session = _build_prompt_session()
         _ = rc
     return 0
 
