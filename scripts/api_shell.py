@@ -27,6 +27,18 @@ except Exception:  # pragma: no cover - rich is a CLI frontend dependency
     Prompt = None  # type: ignore
     RichTable = None  # type: ignore
 
+try:
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.completion import Completer, Completion
+    from prompt_toolkit.document import Document
+    from prompt_toolkit.key_binding import KeyBindings
+except Exception:  # pragma: no cover - prompt_toolkit is a CLI frontend dependency
+    PromptSession = None  # type: ignore
+    Completer = object  # type: ignore
+    Completion = None  # type: ignore
+    Document = object  # type: ignore
+    KeyBindings = None  # type: ignore
+
 _CONSOLE = Console() if Console is not None else None
 
 
@@ -138,6 +150,298 @@ def ensure_connected(*, force: bool = False) -> Tuple[str, str]:
 def _api_request(method: str, path: str, body: Optional[Dict[str, Any]] = None, *, timeout: float = 30.0) -> Tuple[int, Dict[str, Any]]:
     url, token = ensure_connected()
     return _request_with_url({"url": url, "token": token}, method, path, body, timeout=timeout)
+
+
+class _ApiCatalog:
+    """Cached API command/plugin metadata for shell completion."""
+
+    def __init__(self) -> None:
+        self.loaded_at = 0.0
+        self.commands: List[Dict[str, Any]] = []
+        self.plugins: List[Dict[str, Any]] = []
+        self.by_name: Dict[str, Dict[str, Any]] = {}
+        self.aliases: Dict[str, str] = {}
+
+    def _fetch(self) -> Dict[str, Any]:
+        config = load_connection()
+        url = str(config.get("url") or "").strip()
+        token = str(config.get("token") or "").strip()
+        if not url:
+            return {}
+        status, payload = _request_with_url(
+            {"url": url, "token": token},
+            "GET",
+            "/catalog",
+            timeout=5.0,
+        )
+        if status != 200 or not payload.get("ok"):
+            return {}
+        return payload
+
+    def ensure(self, *, force: bool = False) -> None:
+        if not force and self.commands and time.time() - self.loaded_at < 20.0:
+            return
+        try:
+            payload = self._fetch()
+            commands = payload.get("commands") if isinstance(payload, dict) else []
+            plugins = payload.get("plugins") if isinstance(payload, dict) else []
+            self.commands = [c for c in (commands or []) if isinstance(c, dict)]
+            self.plugins = [p for p in (plugins or []) if isinstance(p, dict)]
+            self.by_name = {}
+            self.aliases = {}
+            for command in self.commands:
+                name = str(command.get("name") or "").strip()
+                if not name:
+                    continue
+                self.by_name[name.replace("_", "-").lower()] = command
+                for alias in command.get("aliases") or []:
+                    alias_text = str(alias or "").strip().replace("_", "-").lower()
+                    if alias_text:
+                        self.aliases[alias_text] = name.replace("_", "-").lower()
+            self.loaded_at = time.time()
+        except Exception:
+            pass
+
+    def invalidate(self) -> None:
+        self.loaded_at = 0.0
+
+    def command(self, token: str) -> Optional[Dict[str, Any]]:
+        key = str(token or "").strip().replace("_", "-").lower()
+        key = self.aliases.get(key, key)
+        return self.by_name.get(key)
+
+    def plugin(self, name: str) -> Optional[Dict[str, Any]]:
+        wanted = str(name or "").strip().lower()
+        for plugin in self.plugins:
+            if str(plugin.get("name") or "").strip().lower() == wanted:
+                return plugin
+        return None
+
+
+_CATALOG = _ApiCatalog()
+
+
+def _flag_entries(command: Dict[str, Any]) -> List[Tuple[str, str]]:
+    usage = str(command.get("usage") or "")
+    entries: List[Tuple[str, str]] = []
+    seen: set[str] = set()
+    for arg in command.get("args") or []:
+        if not isinstance(arg, dict):
+            continue
+        name = str(arg.get("name") or "").strip()
+        if not name:
+            continue
+        description = str(arg.get("description") or arg.get("type") or "")
+        choices = arg.get("choices") if isinstance(arg.get("choices"), list) else []
+        flag = name if name.startswith("-") else ""
+        if not flag:
+            if arg.get("type") == "flag" or choices or f"-{name}" in usage:
+                flag = f"-{name}"
+        if not flag or flag in seen:
+            continue
+        seen.add(flag)
+        entries.append((flag, description))
+    for match in re.finditer(r"(?<!\w)(-[A-Za-z][A-Za-z0-9_-]*)", usage):
+        flag = match.group(1)
+        if flag not in seen:
+            seen.add(flag)
+            entries.append((flag, ""))
+    return entries
+
+
+def _arg_choices(command: Dict[str, Any], flag_name: str) -> List[str]:
+    wanted = str(flag_name or "").strip().lstrip("-").lower()
+    for arg in command.get("args") or []:
+        if not isinstance(arg, dict):
+            continue
+        name = str(arg.get("name") or "").strip().lstrip("-").lower()
+        if name == wanted or str(arg.get("query_key") or "").strip().lower() == wanted:
+            choices = arg.get("choices")
+            if isinstance(choices, list):
+                return [str(choice) for choice in choices if str(choice or "").strip()]
+    return []
+
+
+def _tokenize_for_completion(text: str) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    tokens: List[Dict[str, Any]] = []
+    current = ""
+    token_start = 0
+    quote: Optional[str] = None
+    for index, ch in enumerate(text):
+        if quote:
+            if ch == quote:
+                quote = None
+            else:
+                current += ch
+            continue
+        if ch in {"'", '"'}:
+            quote = ch
+            continue
+        if ch.isspace():
+            if current:
+                tokens.append({"text": current, "start": token_start, "end": index})
+                current = ""
+            continue
+        if ch == "|":
+            if current:
+                tokens.append({"text": current, "start": token_start, "end": index})
+                current = ""
+            tokens.append({"text": "|", "start": index, "end": index + 1})
+            continue
+        if not current:
+            token_start = index
+        current += ch
+    current_token = {"text": current, "start": token_start, "end": len(text)} if current else None
+    return tokens, current_token
+
+
+class _ApiCompleter(Completer):  # type: ignore[misc]
+    def get_completions(self, document: Any, complete_event: Any):
+        if Completion is None:
+            return
+        try:
+            yield from self._iter(document.text_before_cursor)
+        except Exception:
+            return
+
+    def _iter(self, text: str):
+        _CATALOG.ensure()
+        completed_tokens, current_token = _tokenize_for_completion(text)
+        last_pipe = -1
+        for index, token in enumerate(completed_tokens):
+            if token.get("text") == "|":
+                last_pipe = index
+        stage_tokens = completed_tokens[last_pipe + 1:]
+        partial = str(current_token.get("text") or "") if current_token else ""
+        start_position = -len(partial) if partial else 0
+
+        if not stage_tokens:
+            matched = False
+            for command in _CATALOG.commands:
+                name = str(command.get("name") or "").strip()
+                if not name:
+                    continue
+                if partial and not name.lower().startswith(partial.lower()) and not any(
+                    str(alias).lower().startswith(partial.lower()) for alias in (command.get("aliases") or [])
+                ):
+                    continue
+                matched = True
+                yield Completion(
+                    name,
+                    start_position=start_position,
+                    display_meta=str(command.get("summary") or command.get("group") or "command"),
+                )
+            if not matched and not partial:
+                return
+            return
+
+        first = stage_tokens[0]
+        command = _CATALOG.command(first.get("text") or "")
+        if command is None:
+            return
+
+        previous = str(stage_tokens[-1].get("text") or "") if stage_tokens else ""
+        previous_lower = previous.lower()
+        flags = _flag_entries(command)
+
+        if partial.startswith("-"):
+            for flag, description in flags:
+                if flag.startswith(partial):
+                    yield Completion(flag, start_position=start_position, display_meta=description or "option")
+            return
+
+        plugin_arg_flags = {"-plugin", "plugin"}
+        instance_arg_flags = {"-instance", "instance", "-store", "store"}
+        if previous_lower in plugin_arg_flags or (previous_lower in {"-add", "-install", "-remove", "-uninstall"} and str(command.get("name") or "").startswith(".plugin")):
+            for plugin in _CATALOG.plugins:
+                name = str(plugin.get("name") or "").strip()
+                if not name or (partial and not name.lower().startswith(partial.lower())):
+                    continue
+                yield Completion(
+                    name,
+                    start_position=start_position,
+                    display_meta=str(plugin.get("label") or "plugin"),
+                )
+            return
+
+        if previous_lower in instance_arg_flags:
+            plugin_name = ""
+            for index, token in enumerate(stage_tokens):
+                if str(token.get("text") or "").lower() in plugin_arg_flags and index + 1 < len(stage_tokens):
+                    plugin_name = str(stage_tokens[index + 1].get("text") or "")
+            instances: List[Tuple[str, str]] = []
+            if plugin_name:
+                plugin_meta = _CATALOG.plugin(plugin_name)
+                for name in (plugin_meta or {}).get("instances") or []:
+                    instances.append((str(name), f"instance ({plugin_name})"))
+            else:
+                seen_instances: set[str] = set()
+                for plugin in _CATALOG.plugins:
+                    for name in plugin.get("instances") or []:
+                        text_name = str(name)
+                        if text_name and text_name not in seen_instances:
+                            seen_instances.add(text_name)
+                            instances.append((text_name, f"instance ({plugin.get('name') or 'plugin'})"))
+            for name, meta in instances:
+                if partial and not name.lower().startswith(partial.lower()):
+                    continue
+                yield Completion(name, start_position=start_position, display_meta=meta)
+            return
+
+        if previous_lower.startswith("-"):
+            choices = _arg_choices(command, previous_lower)
+            if choices:
+                for choice in choices:
+                    if partial and not choice.lower().startswith(partial.lower()):
+                        continue
+                    yield Completion(choice, start_position=start_position, display_meta=f"value for {previous_lower}")
+                return
+
+        if not partial:
+            for flag, description in flags:
+                yield Completion(flag, start_position=0, display_meta=description or "option")
+            return
+
+        # Match positional value choices for the current argument if available.
+        current_arg_choices = _arg_choices(command, previous_lower)
+        for choice in current_arg_choices:
+            if choice.lower().startswith(partial.lower()):
+                yield Completion(choice, start_position=start_position, display_meta="value")
+
+
+def _build_prompt_session():
+    if PromptSession is None or KeyBindings is None or not sys.stdin.isatty():
+        return None
+    bindings = KeyBindings()
+
+    @bindings.add("tab")
+    def _tab(event: Any) -> None:
+        buffer = event.app.current_buffer
+        if buffer.complete_state is None:
+            buffer.start_completion(select_first=False)
+        else:
+            buffer.complete_next()
+
+    @bindings.add("c-space")
+    def _open_completions(event: Any) -> None:
+        event.app.current_buffer.start_completion(select_first=False)
+
+    @bindings.add("enter")
+    def _enter(event: Any) -> None:
+        buffer = event.app.current_buffer
+        if buffer.complete_state is not None and buffer.complete_state.current_completion is not None:
+            buffer.apply_completion(buffer.complete_state.current_completion)
+            return
+        buffer.validate_and_handle()
+
+    try:
+        return PromptSession(
+            completer=_ApiCompleter(),
+            complete_while_typing=True,
+            key_bindings=bindings,
+        )
+    except Exception:
+        return None
 
 
 def render_result(payload: Dict[str, Any]) -> None:
@@ -263,9 +567,14 @@ def run_api_shell() -> int:
     _print("[bold]Medeia-Macina API Shell[/bold]")
     _print(f"[dim]Connected to {url}[/dim]")
     _print("[dim]Type a command (e.g. file -search \"...\"), @N to select a row, .connect to change API, or exit.[/dim]")
+    _print("[dim]Tab completes commands/options; Ctrl+Space opens completions.[/dim]")
+    prompt_session = _build_prompt_session()
     while True:
         try:
-            line = input("> ").strip()
+            if prompt_session is not None:
+                line = prompt_session.prompt("> ").strip()
+            else:
+                line = input("> ").strip()
         except (EOFError, KeyboardInterrupt):
             _print()
             break
@@ -301,7 +610,10 @@ def run_api_shell() -> int:
         if match:
             _select_row(int(match.group(1)))
             continue
-        _run_command(command_text=line)
+        rc = _run_command(command_text=line)
+        if low.startswith((".plugin", ".config")):
+            _CATALOG.invalidate()
+        _ = rc
     return 0
 
 
