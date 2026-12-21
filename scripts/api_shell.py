@@ -151,19 +151,20 @@ def render_result(payload: Dict[str, Any]) -> None:
     rows = payload.get("rows") if isinstance(payload.get("rows"), list) else []
     if columns and RichTable is not None:
         table = RichTable(title=title or None)
+        table.add_column("#", justify="right", no_wrap=True)
         for column in columns:
             table.add_column(str(column))
-        for row in rows:
+        for row_index, row in enumerate(rows, start=1):
             cells = [str(cell) for cell in (row or [])]
             while len(cells) < len(columns):
                 cells.append("")
-            table.add_row(*cells[: len(columns)])
+            table.add_row(str(row_index), *cells[: len(columns)])
         if rows:
             _print(table)
     elif columns and rows:
-        _print(" | ".join(str(c) for c in columns))
-        for row in rows:
-            _print(" | ".join(str(c) for c in (row or [])))
+        _print("# | " + " | ".join(str(c) for c in columns))
+        for row_index, row in enumerate(rows, start=1):
+            _print(f"{row_index} | " + " | ".join(str(c) for c in (row or [])))
     details = payload.get("details") if isinstance(payload.get("details"), dict) else {}
     fields = details.get("fields") if isinstance(details.get("fields"), list) else []
     if fields:
@@ -188,23 +189,11 @@ def render_result(payload: Dict[str, Any]) -> None:
         _print("Tags: " + ", ".join(str(tag) for tag in tags))
 
 
-def _run_command(command_text: str = "", tokens: Optional[List[str]] = None) -> int:
-    body: Dict[str, Any] = {}
-    if tokens is not None:
-        body["tokens"] = [str(token) for token in tokens]
-    if command_text:
-        body["command"] = command_text
-    if not body:
-        return 1
-    status, start = _api_request("POST", "/run", body, timeout=30.0)
-    if status != 200 or not start.get("ok"):
-        _print(f"[red]{start.get('error') or f'API request failed ({status})'}[/red]")
-        return 1
-    job_id = str(start.get("job_id") or "")
+def _follow_job(snapshot: Dict[str, Any]) -> int:
+    job_id = str(snapshot.get("job_id") or snapshot.get("id") or "")
     if not job_id:
-        render_result(start)
-        return 0
-    snapshot = start
+        render_result(snapshot)
+        return 0 if snapshot.get("ok", True) else 1
     last_progress = ""
     last_seq = 0
     while True:
@@ -242,6 +231,32 @@ def _run_command(command_text: str = "", tokens: Optional[List[str]] = None) -> 
     return 0
 
 
+def _run_command(command_text: str = "", tokens: Optional[List[str]] = None) -> int:
+    body: Dict[str, Any] = {}
+    if tokens is not None:
+        body["tokens"] = [str(token) for token in tokens]
+    if command_text:
+        body["command"] = command_text
+    if not body:
+        return 1
+    status, start = _api_request("POST", "/run", body, timeout=30.0)
+    if status != 200 or not start.get("ok"):
+        _print(f"[red]{start.get('error') or f'API request failed ({status})'}[/red]")
+        return 1
+    return _follow_job(start)
+
+
+def _select_row(index: int) -> int:
+    status, payload = _api_request("POST", "/select", {"index": int(index)}, timeout=30.0)
+    if status != 200 or not payload.get("ok"):
+        _print(f"[red]{payload.get('error') or f'Selection failed ({status})'}[/red]")
+        return 1
+    if payload.get("job_id"):
+        return _follow_job(payload)
+    render_result(payload)
+    return 0
+
+
 def run_api_shell() -> int:
     url, _token = ensure_connected()
     _print()
@@ -261,12 +276,14 @@ def run_api_shell() -> int:
             break
         if low in {"help", "?"}:
             _print("Commands are sent to the connected API server.")
-            _print("  @N                  select a result row")
-            _print("  .connect / .config  change API URL/token")
-            _print("  .jobs               list recent API jobs")
-            _print("  exit / quit         leave the shell")
+            _print("  @N            select / follow up on a numbered result row")
+            _print("  .config       open server configuration (sections, plugins, preferences)")
+            _print("  .plugin       manage plugins (use .plugin -available to install)")
+            _print("  .connect      change API URL/token")
+            _print("  .jobs         list recent API jobs")
+            _print("  exit / quit   leave the shell")
             continue
-        if low in {".connect", ".config"}:
+        if low in {".connect", ".api"}:
             try:
                 url, _token = ensure_connected(force=True)
                 _print(f"[dim]Connected to {url}[/dim]")
@@ -282,11 +299,7 @@ def run_api_shell() -> int:
             continue
         match = re.fullmatch(r"@(\d+)", line)
         if match:
-            status, payload = _api_request("POST", "/select", {"index": int(match.group(1))}, timeout=20.0)
-            if status == 200 and payload.get("ok"):
-                render_result(payload)
-            else:
-                _print(f"[red]{payload.get('error') or f'Selection failed ({status})'}[/red]")
+            _select_row(int(match.group(1)))
             continue
         _run_command(command_text=line)
     return 0
