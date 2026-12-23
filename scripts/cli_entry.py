@@ -190,13 +190,6 @@ def _run_cli(clean_args: List[str]) -> int:
     if MedeiaCLI is None:
         try:
             repo_root = _ensure_repo_root_on_sys_path()
-            try:
-                from SYS.database import DB_PATH
-                from SYS.env_check import apply_debug_from_config
-
-                apply_debug_from_config(DB_PATH)
-            except Exception:
-                pass
             from CLI import CLI as _M  # type: ignore
             MedeiaCLI = _M
         except Exception as exc:
@@ -311,13 +304,56 @@ def _oneshot_tail_error(log_path: Path) -> str:
     return ""
 
 
+def _is_api_root(path: Path) -> bool:
+    try:
+        resolved = path.expanduser().resolve()
+    except Exception:
+        return False
+    return (resolved / "SYS").is_dir() and (resolved / "PluginCore").is_dir()
+
+
+def _resolve_api_root(cli_root: Path) -> Optional[Path]:
+    candidates: List[Path] = []
+    for key in ("MM_API_ROOT", "MM_REPO", "MM_ROOT"):
+        raw = str(os.environ.get(key) or "").strip()
+        if raw:
+            candidates.append(Path(raw))
+    try:
+        candidates.append(cli_root.parent / "Medeia-Macina-API")
+    except Exception:
+        pass
+    for candidate in candidates:
+        if _is_api_root(candidate):
+            try:
+                return candidate.expanduser().resolve()
+            except Exception:
+                return candidate
+    return None
+
+
+def _pin_api_root(cli_root: Path) -> None:
+    """Point MM_ROOT at the API checkout. Never use the CLI repo as the database root."""
+    api_root = _resolve_api_root(cli_root)
+    if api_root is not None:
+        os.environ["MM_ROOT"] = str(api_root)
+        return
+    existing = str(os.environ.get("MM_ROOT") or "").strip()
+    if not existing:
+        return
+    try:
+        if not _is_api_root(Path(existing)):
+            os.environ.pop("MM_ROOT", None)
+    except Exception:
+        os.environ.pop("MM_ROOT", None)
+
+
 def _run_oneshot(clean_args: List[str], root: Path) -> int:
     import io
     import threading
     import time
     import traceback
 
-    os.environ.setdefault("MM_ROOT", str(root))  # medios.db must not depend on cwd
+    _pin_api_root(root)
     os.environ["MM_NO_RICH_LIVE"] = "1"  # no Live/cursor control; output goes to a file
 
     log_dir = root / "Log"
@@ -443,14 +479,6 @@ def main(argv: Optional[List[str]] = None) -> int:
     and removed before dispatching to the selected runner.
     """
     args = list(argv) if argv is not None else list(sys.argv[1:])
-
-    try:
-        from scripts.api_compat import ensure_api_url_support
-
-        ensure_api_url_support()
-    except Exception:
-        pass
-
     clean_args = _strip_mode_args(args)
 
     # The repo root must win on sys.path before anything from SYS/CLI is

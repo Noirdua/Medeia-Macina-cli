@@ -637,12 +637,6 @@ class CLI:
 
     def run(self) -> None:
         try:
-            from SYS.env_check import apply_debug_from_config
-
-            apply_debug_from_config(self.ROOT / "medios.db")
-        except Exception:
-            pass
-        try:
             config = self._config_loader.load()
             debug_enabled = sync_debug_from_config(config if isinstance(config, dict) else None)
         except Exception:
@@ -679,9 +673,6 @@ class CLI:
     def _ensure_api_connection(self) -> bool:
         """Require a verified API URL/token before showing the REPL."""
         try:
-            from scripts.api_compat import ensure_api_url_support
-
-            ensure_api_url_support()
             from rich.prompt import Prompt
             from medeia_api import client as api_client
             from medeia_api import server as api_server

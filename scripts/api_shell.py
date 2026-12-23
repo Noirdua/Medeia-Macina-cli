@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from scripts.api_compat import _probe_connection, _request_with_url, normalize_api_url
+from scripts.api_http import probe_connection as _probe_connection, request_with_url as _request_with_url, normalize_api_url
 from scripts import cli_config
 from scripts.cli_config import (
     load_cli_config,
