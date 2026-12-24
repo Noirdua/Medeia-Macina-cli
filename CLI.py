@@ -669,6 +669,12 @@ class CLI:
             clear_config_cache()
         except Exception:
             pass
+        try:
+            from scripts.cli_config import save_connection
+
+            save_connection(str(url or "").strip(), str(token or "").strip())
+        except Exception:
+            pass
 
     def _ensure_api_connection(self) -> bool:
         """Require a verified API URL/token before showing the REPL."""
@@ -684,13 +690,47 @@ class CLI:
             settings = api_server.read_settings(config)
         except Exception:
             settings = {"host": "0.0.0.0", "port": 8765, "token": "", "url": ""}
+        cli_conn: Dict[str, str] = {}
+        try:
+            from scripts.cli_config import load_connection
+
+            cli_conn = load_connection()
+        except Exception:
+            cli_conn = {}
         existing_url = str(settings.get("url") or "").strip()
         existing_token = str(settings.get("token") or "").strip()
+        cli_url = str(cli_conn.get("url") or "").strip()
+        cli_token = str(cli_conn.get("token") or "").strip()
+        raw_host = str(settings.get("host") or "").strip()
+        if raw_host in {"", "0.0.0.0", "::", "[::]", "*"}:
+            local_host = "127.0.0.1"
+        else:
+            local_host = str(api_server._local_host(settings) or raw_host or "127.0.0.1")
+        try:
+            port = int(settings.get("port") or 8765)
+        except Exception:
+            port = 8765
+        derived_local_url = f"http://{local_host}:{port}"
+
+        candidates: List[tuple[str, str]] = []
         if existing_url:
-            ok, _msg, _status = api_client.probe_connection(settings, timeout=2.5)
+            candidates.append((existing_url, existing_token))
+        if cli_url:
+            candidates.append((cli_url, cli_token or existing_token))
+        candidates.append((derived_local_url, existing_token or cli_token))
+
+        seen_candidates: set[tuple[str, str]] = set()
+        for cand_url, cand_token in candidates:
+            key = (cand_url, cand_token)
+            if not cand_url or key in seen_candidates:
+                continue
+            seen_candidates.add(key)
+            ok, _msg, _status = api_client.probe_connection({"url": cand_url, "token": cand_token}, timeout=2.5)
             if ok:
                 return True
-        default_url = existing_url or f"http://{api_server._local_host(settings) or '127.0.0.1'}:{int(settings.get('port') or 8765)}"
+
+        default_url = existing_url or cli_url or derived_local_url
+        existing_token = existing_token or cli_token
         if not sys.stdin.isatty():
             print(
                 f"Not connected to Medeia API at {existing_url or default_url}. "
