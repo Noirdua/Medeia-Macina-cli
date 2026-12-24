@@ -1,0 +1,31 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: Medeia-Macina-cli
+      # The CLI imports the core engine (SYS, PluginCore, medeia_api) from the API repo.
+      - uses: actions/checkout@v4
+        with:
+          repository: Noirdua/medeia-macina-api
+          path: medeia-macina-api
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: pip
+          cache-dependency-path: |
+            Medeia-Macina-cli/pyproject.toml
+            medeia-macina-api/pyproject.toml
+      - name: Install CLI, API core and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e "./medeia-macina-api[cli]" -e ./Medeia-Macina-cli pytest
+      - name: Run tests
+        working-directory: Medeia-Macina-cli
+        run: python -m pytest -q tests
