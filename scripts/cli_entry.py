@@ -347,6 +347,90 @@ def _pin_api_root(cli_root: Path) -> None:
         os.environ.pop("MM_ROOT", None)
 
 
+def _send_mpv_ipc_direct(
+    command: list[Any],
+    *,
+    ipc_path: str | None = None,
+    timeout: float = 0.75,
+) -> bool:
+    """Send an async JSON IPC command to mpv using only stdlib (no SYS/PluginCore)."""
+    import json
+    if not isinstance(command, list) or not command:
+        return False
+    target = str(ipc_path or "").strip()
+    if not target:
+        target = r"\\.\pipe\mpvsocket" if sys.platform == "win32" else "/tmp/mpvsocket"
+    payload = (json.dumps({"command": command, "request_id": 1}, ensure_ascii=False) + "\n").encode("utf-8")
+    try:
+        if sys.platform == "win32":
+            with open(target, "wb", buffering=0) as pipe:
+                pipe.write(payload)
+                pipe.flush()
+            return True
+        import socket
+
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(max(0.1, float(timeout or 0.75)))
+        try:
+            sock.connect(target)
+            sock.sendall(payload)
+            return True
+        finally:
+            try:
+                sock.close()
+            except Exception:
+                pass
+    except Exception:
+        return False
+
+
+def _notify_mpv_completion_standalone(metadata: dict[str, Any], execution_result: dict[str, Any]) -> bool:
+    """Send mpv completion callback + optional OSD message without importing CLI/SYS."""
+    import json
+    callback_sent = False
+    callback = metadata.get("mpv_callback") if isinstance(metadata, dict) else None
+    if isinstance(callback, dict):
+        script_name = str(callback.get("script") or "").strip()
+        message_name = str(callback.get("message") or "").strip()
+        ipc_path = str(callback.get("ipc_path") or "").strip() or None
+        if script_name and message_name:
+            event_payload = {
+                "kind": str(metadata.get("kind") or "").strip(),
+                "phase": "completed",
+                "success": bool(execution_result.get("success")),
+                "status": str(execution_result.get("status") or "completed"),
+                "error": str(execution_result.get("error") or "").strip(),
+                "command_text": str(execution_result.get("command_text") or "").strip(),
+            }
+            callback_sent = _send_mpv_ipc_direct(
+                ["script-message-to", script_name, message_name, json.dumps(event_payload, ensure_ascii=False)],
+                ipc_path=ipc_path,
+            )
+
+    notify = metadata.get("mpv_notify") if isinstance(metadata, dict) else None
+    if not isinstance(notify, dict):
+        return callback_sent
+
+    success = bool(execution_result.get("success"))
+    error_text = str(execution_result.get("error") or "").strip()
+    if success:
+        message = str(notify.get("success_text") or "").strip()
+    else:
+        failure_prefix = str(notify.get("failure_text") or "").strip()
+        message = failure_prefix
+        if error_text:
+            message = f"{message}: {error_text}" if message else error_text
+    if not message:
+        return callback_sent
+    try:
+        duration_ms = int(notify.get("duration_ms") or 3500)
+    except Exception:
+        duration_ms = 3500
+    ipc_path = str(notify.get("ipc_path") or "").strip() or None
+    notified = _send_mpv_ipc_direct(["show-text", message, max(0, duration_ms)], ipc_path=ipc_path)
+    return bool(callback_sent or notified)
+
+
 def _run_oneshot(clean_args: List[str], root: Path) -> int:
     import io
     import threading
@@ -407,19 +491,20 @@ def _run_oneshot(clean_args: List[str], root: Path) -> int:
             return
         state["done"] = True
         try:
-            import CLI as _cli  # type: ignore
-
-            if not getattr(_cli, "MPV_COMPLETION_SENT", False):
-                err = "" if code == 0 else ((error or "failed") + " (see " + log_ref + ")")
-                _cli._notify_mpv_completion(
-                    metadata,
-                    {
-                        "status": "completed" if code == 0 else "failed",
-                        "success": code == 0,
-                        "error": err,
-                        "command_text": command_text,
-                    },
-                )
+            err = "" if code == 0 else ((error or "failed") + " (see " + log_ref + ")")
+            result_payload = {
+                "status": "completed" if code == 0 else "failed",
+                "success": code == 0,
+                "error": err,
+                "command_text": command_text,
+            }
+            existing_cli = sys.modules.get("CLI")
+            if existing_cli is not None and getattr(existing_cli, "MPV_COMPLETION_SENT", False):
+                pass
+            elif existing_cli is not None and callable(getattr(existing_cli, "_notify_mpv_completion", None)):
+                existing_cli._notify_mpv_completion(metadata, result_payload)
+            else:
+                _notify_mpv_completion_standalone(metadata, result_payload)
         except Exception:
             traceback.print_exc()
         _oneshot_write_status(

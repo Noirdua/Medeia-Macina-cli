@@ -78,10 +78,12 @@ def ensure_connected(*, force: bool = False) -> Tuple[str, str]:
     config = load_connection()
     url = str(config.get("url") or "").strip()
     token = str(config.get("token") or "").strip()
-    if url and not force:
-        ok, _message, _status = _probe_connection({"url": url, "token": token}, timeout=2.5)
-        if ok:
-            return url, token
+    if not force:
+        probe_urls = [url] if url else ["http://127.0.0.1:8765"]
+        for cand_url in probe_urls:
+            ok, _message, _status = _probe_connection({"url": cand_url, "token": token}, timeout=2.5)
+            if ok:
+                return cand_url, token
     if not sys.stdin.isatty():
         print(f"Not connected to Medeia API at {url or 'http://127.0.0.1:8765'}.", file=sys.stderr)
         print("Run 'mm' interactively to enter the API URL and token.", file=sys.stderr)
